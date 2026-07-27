@@ -35,6 +35,6 @@ pyo3-async-runtimes = { version = "0.26.0", features = ["tokio-runtime"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8"
 tokio = { version = "1.46.1", features = ["net", "rt", "rt-multi-thread", "sync", "macros", "time"] }
-tokio-tungstenite = { version = "0.27.0", default-features = false, features = ["rustls-tls-native-roots"] }
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["rustls-tls-native-roots"] }
 tower-service = "0.3"
 url = "2.5"
