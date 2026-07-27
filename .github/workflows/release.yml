@@ -32,7 +32,7 @@ jobs:
       commit: ${{ steps.version.outputs.commit }}
     steps:
       - name: Check out release tag
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.ref }}
 
@@ -89,7 +89,7 @@ jobs:
         target: [x86_64, aarch64]
     steps:
       - name: Check out validated release tag
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ needs.validate-version.outputs.commit }}
 
@@ -131,7 +131,7 @@ jobs:
             target: aarch64
     steps:
       - name: Check out validated release tag
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ needs.validate-version.outputs.commit }}
 
@@ -170,7 +170,7 @@ jobs:
       contents: read
     steps:
       - name: Check out validated release tag
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ needs.validate-version.outputs.commit }}
 
@@ -210,7 +210,7 @@ jobs:
       contents: read
     steps:
       - name: Check out validated release tag
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ needs.validate-version.outputs.commit }}
 
