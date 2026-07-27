@@ -1,0 +1,47 @@
+[build-system]
+requires = ["maturin>=1.8,<2"]
+build-backend = "maturin"
+
+[project]
+name = "pyohttp"
+version = "0.1.0"
+description = "An async HTTP client backed by Rust, Hyper, Tokio, and PyO3"
+readme = "README.md"
+requires-python = ">=3.14"
+license = { file = "LICENSE" }
+authors = [{ name = "Kirua" }]
+keywords = ["asyncio", "http", "http-client", "websocket", "rust"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Framework :: AsyncIO",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Rust",
+    "Topic :: Internet :: WWW/HTTP",
+    "Topic :: Software Development :: Libraries",
+    "Typing :: Typed",
+]
+
+[project.urls]
+Homepage = "https://github.com/ckirua/pyohttp"
+Documentation = "https://github.com/ckirua/pyohttp#readme"
+Repository = "https://github.com/ckirua/pyohttp"
+Issues = "https://github.com/ckirua/pyohttp/issues"
+Changelog = "https://github.com/ckirua/pyohttp/blob/main/docs/CHANGELOG.md"
+
+[project.optional-dependencies]
+dev = [
+    "maturin>=1.8,<2",
+    "h2>=4.3,<5",
+    "websockets>=16,<17",
+]
+benchmark = [
+    "aiohttp>=3.14,<4",
+    "httpx>=0.28,<1",
+]
+
+[tool.maturin]
+module-name = "pyohttp._pyohttp"
+bindings = "pyo3"

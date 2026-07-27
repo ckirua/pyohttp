@@ -1,0 +1,450 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag in vX.Y.Z form
+        required: true
+        type: string
+
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+permissions: {}
+
+env:
+  PYTHON_VERSION: "3.14"
+
+jobs:
+  validate-version:
+    name: Validate release tag and versions
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      version: ${{ steps.version.outputs.version }}
+      commit: ${{ steps.version.outputs.commit }}
+    steps:
+      - name: Check out release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.ref }}
+
+      - name: Match tag to Python and Rust versions
+        id: version
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          python - <<'PY'
+          import os
+          import re
+          import tomllib
+          from pathlib import Path
+
+          tag = os.environ["RELEASE_TAG"]
+          if re.fullmatch(r"v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)", tag) is None:
+              raise SystemExit(f"release tag must be exactly vX.Y.Z: {tag!r}")
+
+          pyproject = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+          cargo = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))
+          expected = tag[1:]
+          versions = {
+              "pyproject.toml": pyproject["project"]["version"],
+              "Cargo.toml": cargo["package"]["version"],
+          }
+          mismatches = {
+              filename: version
+              for filename, version in versions.items()
+              if version != expected
+          }
+          if mismatches:
+              raise SystemExit(
+                  f"tag {tag!r} requires version {expected!r}; found {mismatches!r}"
+              )
+          print(f"validated {tag} against both package manifests")
+          PY
+          if ! git show-ref --verify --quiet "refs/tags/$RELEASE_TAG"; then
+            echo "::error::Release ref is not an existing tag: $RELEASE_TAG"
+            exit 1
+          fi
+          echo "tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+          echo "version=${RELEASE_TAG#v}" >> "$GITHUB_OUTPUT"
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  build-linux-wheels:
+    name: Linux ${{ matrix.target }} wheel
+    needs: validate-version
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [x86_64, aarch64]
+    steps:
+      - name: Check out validated release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.validate-version.outputs.commit }}
+
+      - name: Set up QEMU
+        if: matrix.target == 'aarch64'
+        uses: docker/setup-qemu-action@v3
+
+      - name: Build CPython 3.14 manylinux 2.17 wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          command: build
+          maturin-version: v1.14.1
+          target: ${{ matrix.target }}
+          manylinux: "2_17"
+          args: >-
+            --release --locked --compatibility pypi
+            --interpreter python3.14 --out dist
+
+      - name: Upload Linux wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheel-linux-${{ matrix.target }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  build-macos-wheels:
+    name: macOS ${{ matrix.target }} wheel
+    needs: validate-version
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15-intel
+            target: x86_64
+          - runner: macos-15
+            target: aarch64
+    steps:
+      - name: Check out validated release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.validate-version.outputs.commit }}
+
+      - name: Set up CPython 3.14
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}-apple-darwin
+
+      - name: Build CPython 3.14 macOS wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          command: build
+          maturin-version: v1.14.1
+          target: ${{ matrix.target }}
+          args: >-
+            --release --locked --compatibility pypi
+            --interpreter python3.14 --out dist
+
+      - name: Upload macOS wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheel-macos-${{ matrix.target }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  build-windows-wheel:
+    name: Windows x64 wheel
+    needs: validate-version
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out validated release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.validate-version.outputs.commit }}
+
+      - name: Set up CPython 3.14
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          architecture: x64
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Build CPython 3.14 Windows wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          command: build
+          maturin-version: v1.14.1
+          target: x64
+          args: >-
+            --release --locked --compatibility pypi
+            --interpreter python --out dist
+
+      - name: Upload Windows wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheel-windows-x64
+          path: dist/*.whl
+          if-no-files-found: error
+
+  build-sdist:
+    name: Source distribution
+    needs: validate-version
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out validated release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.validate-version.outputs.commit }}
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build source distribution
+        uses: PyO3/maturin-action@v1
+        with:
+          command: sdist
+          maturin-version: v1.14.1
+          args: --out dist
+
+      - name: Upload source distribution
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  inspect-artifacts:
+    name: Inspect release artifacts
+    needs:
+      - validate-version
+      - build-linux-wheels
+      - build-macos-wheels
+      - build-windows-wheel
+      - build-sdist
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: wheel-*
+          path: dist
+          merge-multiple: true
+
+      - name: Download source distribution
+        uses: actions/download-artifact@v4
+        with:
+          name: sdist
+          path: dist
+
+      - name: Validate artifact set and package contents
+        env:
+          RELEASE_VERSION: ${{ needs.validate-version.outputs.version }}
+        run: |
+          python - <<'PY'
+          import email
+          import os
+          import tarfile
+          from pathlib import Path
+          from zipfile import ZipFile
+
+          dist = Path("dist")
+          wheels = sorted(dist.glob("*.whl"))
+          sdists = sorted(dist.glob("*.tar.gz"))
+          assert len(wheels) == 5, wheels
+          assert len(sdists) == 1, sdists
+
+          expected_platforms = {
+              "manylinux_2_17_x86_64": False,
+              "manylinux_2_17_aarch64": False,
+              "macosx_": 0,
+              "win_amd64": False,
+          }
+          mac_arches = {"x86_64": False, "arm64": False}
+          version = os.environ["RELEASE_VERSION"]
+          for wheel_path in wheels:
+              name = wheel_path.name
+              assert f"pyohttp-{version}-cp314-cp314-" in name, name
+              for platform in ("manylinux_2_17_x86_64", "manylinux_2_17_aarch64", "win_amd64"):
+                  if platform in name:
+                      expected_platforms[platform] = True
+              if "macosx_" in name:
+                  expected_platforms["macosx_"] += 1
+                  for arch in mac_arches:
+                      if name.endswith(f"_{arch}.whl"):
+                          mac_arches[arch] = True
+
+              with ZipFile(wheel_path) as wheel:
+                  names = wheel.namelist()
+                  required_package_files = {
+                      "pyohttp/__init__.py",
+                      "pyohttp/__init__.pyi",
+                      "pyohttp/_pyohttp.pyi",
+                      "pyohttp/py.typed",
+                  }
+                  assert required_package_files <= set(names), (name, required_package_files - set(names))
+                  assert any(path.endswith(".dist-info/licenses/LICENSE") for path in names), name
+                  native_paths = [
+                      path for path in names
+                      if path.endswith((".so", ".pyd", ".dylib"))
+                  ]
+                  assert len(native_paths) == 1, (name, native_paths)
+                  assert b"_diagnostic_start" not in wheel.read(native_paths[0]), name
+                  metadata_paths = [path for path in names if path.endswith(".dist-info/METADATA")]
+                  assert len(metadata_paths) == 1, (name, metadata_paths)
+                  metadata = email.message_from_bytes(wheel.read(metadata_paths[0]))
+                  assert metadata["Version"] == version, (name, metadata["Version"])
+
+          assert all(expected_platforms[platform] for platform in (
+              "manylinux_2_17_x86_64",
+              "manylinux_2_17_aarch64",
+              "win_amd64",
+          )), expected_platforms
+          assert expected_platforms["macosx_"] == 2, expected_platforms
+          assert all(mac_arches.values()), mac_arches
+
+          sdist = sdists[0]
+          assert sdist.name == f"pyohttp-{version}.tar.gz", sdist
+          with tarfile.open(sdist, "r:gz") as archive:
+              names = archive.getnames()
+          assert any(path.endswith("/pyproject.toml") for path in names), names
+          assert any(path.endswith("/Cargo.toml") for path in names), names
+          assert any(path.endswith("/Cargo.lock") for path in names), names
+          for required in (
+              "README.md",
+              "LICENSE",
+              "pyohttp/_pyohttp.pyi",
+              "pyohttp/__init__.py",
+              "pyohttp/__init__.pyi",
+              "pyohttp/py.typed",
+              "src/lib.rs",
+              "docs/CONTRIBUTING.md",
+              "docs/SECURITY.md",
+              "docs/CODE_OF_CONDUCT.md",
+              "docs/CHANGELOG.md",
+              "docs/RELEASING.md",
+          ):
+              assert any(path.endswith(f"/{required}") for path in names), (required, names)
+          forbidden_parts = {"target", ".venv", "__pycache__", ".pytest_cache"}
+          assert not any(
+              forbidden_parts.intersection(Path(path).parts)
+              for path in names
+          ), names
+          print("validated release artifacts:", *(path.name for path in wheels), sdist.name)
+          PY
+
+      - name: Upload inspected release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-dist
+          path: dist/*
+          if-no-files-found: error
+
+  stage-github:
+    name: Stage draft GitHub release
+    needs:
+      - validate-version
+      - inspect-artifacts
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download inspected release bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: release-dist
+          path: dist
+
+      - name: Create draft release and upload artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.validate-version.outputs.tag }}
+          RELEASE_COMMIT: ${{ needs.validate-version.outputs.commit }}
+        run: |
+          tag_object=$(
+            gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG" \
+              --jq '.object | [.type, .sha] | @tsv'
+          )
+          IFS=$'\t' read -r object_type object_sha <<< "$tag_object"
+          while [[ "$object_type" == "tag" ]]; do
+            tag_object=$(
+              gh api "repos/$GITHUB_REPOSITORY/git/tags/$object_sha" \
+                --jq '.object | [.type, .sha] | @tsv'
+            )
+            IFS=$'\t' read -r object_type object_sha <<< "$tag_object"
+          done
+          if [[ "$object_type" != "commit" || "$object_sha" != "$RELEASE_COMMIT" ]]; then
+            echo "::error::Tag $RELEASE_TAG no longer points to validated commit $RELEASE_COMMIT"
+            exit 1
+          fi
+
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" dist/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --clobber
+          else
+            gh release create "$RELEASE_TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --verify-tag \
+              --generate-notes \
+              --draft \
+              dist/*
+          fi
+
+  publish-pypi:
+    name: Publish to PyPI
+    needs:
+      - validate-version
+      - inspect-artifacts
+      - stage-github
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/pyohttp
+    permissions:
+      id-token: write
+    steps:
+      - name: Download inspected release bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: release-dist
+          path: dist
+
+      - name: Publish release bundle with trusted publishing
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist
+
+  publish-github:
+    name: Publish GitHub release
+    needs:
+      - validate-version
+      - stage-github
+      - publish-pypi
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Publish the staged GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.validate-version.outputs.tag }}
+        run: gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false

@@ -1,0 +1,50 @@
+name: Feature request
+description: Propose a focused capability or API improvement
+title: "[Feature]: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Explain the use case and desired contract. Questions about suspected vulnerabilities belong in private reporting, not this form.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What concrete task is difficult or impossible today?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe the public API and observable behavior, including important boundaries or failure modes.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Describe current workarounds or smaller alternatives.
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Add examples or links that clarify the request. Do not include secrets or personal data.
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checklist
+      options:
+        - label: I searched existing issues and the README for this capability.
+          required: true
+        - label: This request describes one focused user-visible change.
+          required: true
+        - label: This is not a security vulnerability.
+          required: true

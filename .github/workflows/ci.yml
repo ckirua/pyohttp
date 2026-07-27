@@ -1,0 +1,199 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  PYTHON_VERSION: "3.14"
+  MATURIN_VERSION: "1.14.1"
+
+jobs:
+  rust-checks:
+    name: Rust checks and tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Check default Cargo features
+        run: cargo check --locked
+
+      - name: Check diagnostics Cargo feature
+        run: cargo check --locked --features diagnostics
+
+      - name: Run Rust tests
+        run: cargo test --locked
+
+  wheel-smoke:
+    name: ${{ matrix.os }} wheel smoke
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Create build environment
+        run: python -m venv .venv
+
+      - name: Install locked build frontend
+        env:
+          PYTHON_BIN: ${{ runner.os == 'Windows' && '.venv/Scripts/python' || '.venv/bin/python' }}
+        run: |
+          "$PYTHON_BIN" -m pip install --upgrade pip
+          "$PYTHON_BIN" -m pip install "maturin==$MATURIN_VERSION"
+
+      - name: Build locked release wheel
+        env:
+          PYTHON_BIN: ${{ runner.os == 'Windows' && '.venv/Scripts/python' || '.venv/bin/python' }}
+        run: |
+          "$PYTHON_BIN" -m maturin build \
+            --release \
+            --locked \
+            --compatibility pypi \
+            --interpreter "$PYTHON_BIN" \
+            --out dist
+
+      - name: Inspect wheel stub
+        env:
+          PYTHON_BIN: ${{ runner.os == 'Windows' && '.venv/Scripts/python' || '.venv/bin/python' }}
+        run: |
+          "$PYTHON_BIN" - <<'PY'
+          from pathlib import Path
+          from zipfile import ZipFile
+
+          wheels = sorted(Path("dist").glob("*.whl"))
+          assert len(wheels) == 1, wheels
+          with ZipFile(wheels[0]) as wheel:
+              names = set(wheel.namelist())
+          required = {
+              "pyohttp/__init__.py",
+              "pyohttp/__init__.pyi",
+              "pyohttp/_pyohttp.pyi",
+              "pyohttp/py.typed",
+          }
+          assert required <= names, (required - names, names)
+          print(f"validated stub in {wheels[0]}")
+          PY
+
+      - name: Install wheel
+        env:
+          PYTHON_BIN: ${{ runner.os == 'Windows' && '.venv/Scripts/python' || '.venv/bin/python' }}
+        run: |
+          "$PYTHON_BIN" - <<'PY'
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          wheel = next(Path("dist").glob("*.whl"))
+          subprocess.check_call([
+              sys.executable,
+              "-m",
+              "pip",
+              "install",
+              "--force-reinstall",
+              "--no-deps",
+              str(wheel),
+          ])
+          PY
+
+      - name: Run local HTTP smoke test
+        env:
+          PYTHON_BIN: ${{ runner.os == 'Windows' && '.venv/Scripts/python' || '.venv/bin/python' }}
+        run: |
+          "$PYTHON_BIN" - <<'PY'
+          import asyncio
+
+          import pyohttp
+
+          BODY = b"pyohttp-local-smoke"
+
+          async def serve(reader, writer):
+              try:
+                  await reader.readuntil(b"\r\n\r\n")
+                  writer.write(
+                      b"HTTP/1.1 200 OK\r\n"
+                      + f"Content-Length: {len(BODY)}\r\n".encode()
+                      + b"Connection: close\r\n\r\n"
+                      + BODY
+                  )
+                  await writer.drain()
+              finally:
+                  writer.close()
+                  await writer.wait_closed()
+
+          async def main():
+              assert not hasattr(
+                  pyohttp.AsyncHTTPClient, "_diagnostic_start"
+              ), "standard wheel unexpectedly includes diagnostics"
+              server = await asyncio.start_server(serve, "127.0.0.1", 0)
+              port = server.sockets[0].getsockname()[1]
+              try:
+                  status, body = await pyohttp.get(f"http://127.0.0.1:{port}/")
+                  assert status == 200, status
+                  assert body == BODY, body
+              finally:
+                  server.close()
+                  await server.wait_closed()
+
+          asyncio.run(main())
+          print("local HTTP smoke test passed")
+          PY
+
+  python-fixtures:
+    name: Full Python fixture suite
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Create fixture environment
+        run: python -m venv .venv
+
+      - name: Install project with dev fixtures
+        run: |
+          .venv/bin/python -m pip install --upgrade pip
+          .venv/bin/python -m pip install "maturin==$MATURIN_VERSION"
+          .venv/bin/python -m maturin develop \
+            --release \
+            --locked \
+            --features diagnostics \
+            --extras dev
+
+      - name: Run full Python fixture suite
+        run: .venv/bin/python -m unittest discover -s tests -v
