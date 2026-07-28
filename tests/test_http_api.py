@@ -27,6 +27,8 @@ class LocalHTTPServer:
 
     def __init__(self) -> None:
         self.requests: list[RecordedRequest] = []
+        self.request_started = asyncio.Event()
+        self.request_finished = asyncio.Event()
         self.active_requests = 0
         self.max_active_requests = 0
         self._server: asyncio.Server | None = None
@@ -95,6 +97,7 @@ class LocalHTTPServer:
                 body = await reader.readexactly(content_lengths[-1]) if content_lengths else b""
                 request = RecordedRequest(method, target, headers, body)
                 self.requests.append(request)
+                self.request_started.set()
                 self.active_requests += 1
                 self.max_active_requests = max(
                     self.max_active_requests, self.active_requests
@@ -103,6 +106,7 @@ class LocalHTTPServer:
                     should_close = await self._route(reader, writer, request)
                 finally:
                     self.active_requests -= 1
+                    self.request_finished.set()
                 requested_close = any(
                     name.lower() == "connection" and value.lower() == "close"
                     for name, value in headers
@@ -321,6 +325,86 @@ class HTTPAPIIntegrationTests(unittest.IsolatedAsyncioTestCase):
         finally:
             client.close()
             pool.close()
+
+    async def test_client_get_returns_status_and_body_tuple(self) -> None:
+        client = pyohttp.AsyncHTTPClient()
+        try:
+            result = await client.get(self.origin.url("/legacy"))
+        finally:
+            client.close()
+        self.assertEqual(result, (200, b"legacy-ok"))
+
+    async def test_get_preserves_legacy_no_redirect_behavior(self) -> None:
+        result = await pyohttp.get(self.origin.url("/redirect/start"))
+
+        self.assertEqual(result, (302, b""))
+        self.assertEqual(
+            [urlsplit(request.target).path for request in self.origin.requests],
+            ["/redirect/start"],
+        )
+
+    async def test_client_request_keeps_rich_redirect_behavior(self) -> None:
+        client = pyohttp.AsyncHTTPClient()
+        try:
+            response = await client.request(
+                pyohttp.Request("GET", self.origin.url("/redirect/start"))
+            )
+        finally:
+            client.close()
+
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.url, self.origin.url("/final?via=relative"))
+        self.assertEqual(response.body, b"no-cookie")
+        self.assertEqual(
+            [urlsplit(request.target).path for request in self.origin.requests],
+            ["/redirect/start", "/final"],
+        )
+
+    async def test_closed_client_and_pool_reject_get(self) -> None:
+        client = pyohttp.AsyncHTTPClient()
+        client.close()
+        self.assertTrue(client.closed)
+        with self.assertRaisesRegex(RuntimeError, "client is closed"):
+            await client.get(self.origin.url("/legacy"))
+
+        pool = pyohttp.AsyncHTTPPool(2)
+        pool.close()
+        self.assertTrue(pool.closed)
+        with self.assertRaisesRegex(RuntimeError, "client is closed"):
+            await pool.get(self.origin.url("/legacy"))
+
+    async def test_cancelled_client_get_allows_following_request(self) -> None:
+        client = pyohttp.AsyncHTTPClient()
+        pending = asyncio.ensure_future(client.get(self.origin.url("/stream-hold")))
+        try:
+            await asyncio.wait_for(self.origin.request_started.wait(), timeout=1.0)
+            pending.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await pending
+            await asyncio.wait_for(self.origin.request_finished.wait(), timeout=1.0)
+            self.assertEqual(
+                await client.get(self.origin.url("/legacy")),
+                (200, b"legacy-ok"),
+            )
+        finally:
+            client.close()
+
+    async def test_pool_get_many_returns_results_in_input_order(self) -> None:
+        pool = pyohttp.AsyncHTTPPool(2)
+        urls = [
+            self.origin.url("/many/first?delay=0.08"),
+            self.origin.url("/many/second?delay=0.01"),
+            self.origin.url("/many/third?delay=0.03"),
+        ]
+        try:
+            results = await pool.get_many(urls)
+        finally:
+            pool.close()
+
+        self.assertEqual(
+            results,
+            [(200, b"first"), (200, b"second"), (200, b"third")],
+        )
 
     async def test_request_duplicate_headers_params_and_content_reach_wire(self) -> None:
         request = pyohttp.Request(
@@ -845,7 +929,6 @@ class HTTPAPIIntegrationTests(unittest.IsolatedAsyncioTestCase):
                         self.origin.url("/many/must-not-start"),
                     ]
                 )
-            await asyncio.sleep(0.05)
         finally:
             pool.close()
 

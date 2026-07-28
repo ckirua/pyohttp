@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Focused loopback examples for pooled batches, incremental response streaming,
+  and WebSocket text, binary, ping, metadata, and close handling.
+- Reproducible local HTTP benchmark results and methodology.
+
 ## [0.1.0] - 2026-07-27
 
 ### Added

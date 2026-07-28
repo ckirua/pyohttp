@@ -646,7 +646,9 @@ and HTTP/2, WebSockets, diagnostics, and the benchmark harness.
 ## Isolated local benchmark
 
 [`benchmarks/benchmark.py`](benchmarks/benchmark.py) runs deterministic local
-HTTP/1.1 and HTTPS fixtures. Optional comparison clients can be installed with:
+HTTP/1.1 and HTTPS fixtures. The latest measured matrix and its limitations are
+recorded in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
+Optional comparison clients can be installed with:
 
 ```console
 python -m pip install -e ".[benchmark]"
@@ -696,5 +698,6 @@ public issue; follow the private process in the [security policy](docs/SECURITY.
 - [Code of Conduct](docs/CODE_OF_CONDUCT.md)
 - [Security policy](docs/SECURITY.md)
 - [Changelog](docs/CHANGELOG.md)
+- [Benchmark results](docs/BENCHMARKS.md)
 - [Release process](docs/RELEASING.md)
 - [MIT license](LICENSE)

@@ -4,11 +4,13 @@ mod tls;
 mod transport;
 mod websocket;
 
+use std::any::Any;
 use std::collections::HashMap;
 #[cfg(feature = "diagnostics")]
 use std::collections::VecDeque;
 use std::fmt;
 use std::future::Future;
+use std::panic::AssertUnwindSafe;
 use std::sync::{
     Arc, Mutex as StdMutex, RwLock as StdRwLock,
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -31,9 +33,7 @@ use pyo3::exceptions::{
     PyOSError, PyRuntimeError, PyStopAsyncIteration, PyTimeoutError, PyValueError,
 };
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyBytes, PyList, PyModule, PyTuple};
-#[cfg(feature = "diagnostics")]
-use pyo3::types::PyDict;
+use pyo3::types::{PyAny, PyBytes, PyDict, PyList, PyModule, PyTuple};
 use rustls::ClientConfig;
 use tls::TLSConfig;
 use tokio::sync::{Mutex, Notify};
@@ -42,6 +42,7 @@ use websocket::{WebSocket, WebSocketConnectConfig, WebSocketProxy, connect_webso
 
 #[derive(Debug)]
 enum FetchError {
+    Cancelled,
     Closed,
     InvalidUrl(String),
     Network(String),
@@ -53,6 +54,7 @@ enum FetchError {
 impl fmt::Display for FetchError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Cancelled => f.write_str("request cancelled"),
             Self::Closed => f.write_str("client is closed"),
             Self::InvalidUrl(value) | Self::Network(value) | Self::Body(value) => f.write_str(value),
             Self::Timeout => f.write_str("request timed out"),
@@ -67,7 +69,9 @@ fn map_error_with_message(error: FetchError, message: String) -> PyErr {
         FetchError::Network(_) => PyOSError::new_err(message),
         FetchError::Body(_) => PyRuntimeError::new_err(message),
         FetchError::Timeout => PyTimeoutError::new_err(message),
-        FetchError::Redirects | FetchError::Closed => PyRuntimeError::new_err(message),
+        FetchError::Cancelled | FetchError::Redirects | FetchError::Closed => {
+            PyRuntimeError::new_err(message)
+        }
     }
 }
 
@@ -590,15 +594,56 @@ async fn fetch_legacy_complete(
     };
     run_with_timeout(timeout, work).await
 }
+async fn fetch_legacy_lean(
+    runtime: &RuntimeConfig,
+    parsed: ParsedRequest,
+) -> Result<(StatusCode, Bytes), FetchError> {
+    let timeout = parsed.template.timeout;
+    let work = async {
+        let (status, body) = if parsed.template.follow_redirects {
+            let (response, _) = fetch_final_response(runtime, parsed, None).await?;
+            let status = response.status();
+            let body = response
+                .into_body()
+                .collect()
+                .await
+                .map_err(|error| FetchError::Body(format!("failed to read complete HTTP body: {error}")))?
+                .to_bytes();
+            (status, body)
+        } else {
+            let request = HttpRequest::builder()
+                .method(Method::GET)
+                .uri(parsed.url.clone())
+                .body(Full::new(Bytes::new()))
+                .map_err(|error| FetchError::InvalidUrl(format!("failed to construct request: {error}")))?;
+            let response = runtime
+                .direct
+                .request(request)
+                .await
+                .map_err(|error| FetchError::Network(error.to_string()))?;
+            let status = response.status();
+            let body = response
+                .into_body()
+                .collect()
+                .await
+                .map_err(|error| FetchError::Body(format!("failed to read complete HTTP body: {error}")))?
+                .to_bytes();
+            (status, body)
+        };
+        Ok((status, body))
+    };
+    run_with_timeout(timeout, work).await
+}
 
-async fn fetch_indexed_legacy(
-    runtime: Arc<RuntimeConfig>,
+
+fn fetch_indexed_legacy<'a>(
+    runtime: &'a RuntimeConfig,
     index: usize,
     request: ParsedRequest,
-) -> (usize, Result<(StatusCode, Bytes), FetchError>) {
-    let result = fetch_legacy_complete(&runtime, request).await;
-    (index, result)
+) -> impl Future<Output = (usize, Result<(StatusCode, Bytes), FetchError>)> + 'a {
+    fetch_legacy_lean(runtime, request).map(move |result| (index, result))
 }
+
 
 fn string_pairs_tuple(py: Python<'_>, pairs: &[(String, String)]) -> PyResult<Py<PyTuple>> {
     let values = pairs
@@ -956,6 +1001,339 @@ fn start_rich<'py>(
     })
 }
 
+#[pyclass]
+struct CancellationCallback {
+    tx: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+#[pymethods]
+impl CancellationCallback {
+    fn __call__(&mut self, future: &Bound<'_, PyAny>) -> PyResult<()> {
+        if future.call_method0("cancelled")?.extract::<bool>()? {
+            if let Some(tx) = self.tx.take() {
+                let _ = tx.send(());
+            }
+        }
+        Ok(())
+    }
+}
+
+#[pyclass]
+struct CompletionCallback {
+    future: Py<PyAny>,
+    result: Option<Result<Py<PyAny>, Py<PyAny>>>,
+}
+
+#[pymethods]
+impl CompletionCallback {
+    fn __call__(&mut self) -> PyResult<()> {
+        Python::attach(|py| {
+            let future = self.future.bind(py);
+            let done = future
+                .call_method0("done")
+                .and_then(|value| value.extract::<bool>())
+                .unwrap_or(true);
+            if done {
+                self.result.take();
+                return Ok(());
+            }
+
+            match self.result.take() {
+                Some(Ok(value)) => {
+                    let _ = future.call_method1("set_result", (value.bind(py),));
+                }
+                Some(Err(error)) => {
+                    let _ = future.call_method1("set_exception", (error.bind(py),));
+                }
+                None => {}
+            }
+            Ok(())
+        })
+    }
+}
+
+fn panic_message(payload: &(dyn Any + Send)) -> &str {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        message
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.as_str()
+    } else {
+        "unknown error"
+    }
+}
+
+fn completion_result(
+    py: Python<'_>,
+    result: Result<(StatusCode, Bytes), FetchError>,
+) -> Result<Py<PyAny>, Py<PyAny>> {
+    match result {
+        Ok((status, body)) => {
+            let status = status
+                .as_u16()
+                .into_pyobject(py)
+                .unwrap()
+                .into_any();
+            let body = PyBytes::new(py, &body).into_any();
+            PyTuple::new(py, [status, body])
+                .map(|value| value.unbind().into_any())
+                .map_err(|error| error.into_value(py).into_any())
+        }
+        Err(error) => Err(map_error(error).into_value(py).into_any()),
+    }
+}
+fn completion_list_result(
+    py: Python<'_>,
+    result: Result<Vec<(u16, Bytes)>, (Option<usize>, FetchError)>,
+) -> Result<Py<PyAny>, Py<PyAny>> {
+    match result {
+        Ok(output) => {
+            let list = PyList::empty(py);
+            for (status, body) in output {
+                if let Err(error) = list.append((status, PyBytes::new(py, &body))) {
+                    return Err(error.into_value(py).into_any());
+                }
+            }
+            Ok(list.unbind().into_any())
+        }
+        Err((Some(index), error)) => Err(map_get_many_error(index, error).into_value(py).into_any()),
+        Err((None, error)) => Err(map_error(error).into_value(py).into_any()),
+    }
+}
+
+
+fn schedule_completion(
+    py: Python<'_>,
+    event_loop: &Py<PyAny>,
+    future: &Py<PyAny>,
+    context: &Py<PyAny>,
+    result: Result<Py<PyAny>, Py<PyAny>>,
+) {
+    let future_bound = future.bind(py);
+    if future_bound
+        .call_method0("done")
+        .and_then(|value| value.extract::<bool>())
+        .unwrap_or(true)
+    {
+        return;
+    }
+
+    let callback = match Py::new(
+        py,
+        CompletionCallback {
+            future: future.clone_ref(py),
+            result: Some(result),
+        },
+    ) {
+        Ok(callback) => callback,
+        Err(_) => return,
+    };
+    let kwargs = PyDict::new(py);
+    if kwargs.set_item("context", context.bind(py)).is_err() {
+        return;
+    }
+    let _ = event_loop
+        .bind(py)
+        .call_method("call_soon_threadsafe", (callback,), Some(&kwargs));
+}
+fn schedule_tuple_completion(
+    py: Python<'_>,
+    event_loop: &Py<PyAny>,
+    future: &Py<PyAny>,
+    context: &Py<PyAny>,
+    result: Result<Py<PyAny>, Py<PyAny>>,
+) {
+    let future_bound = future.bind(py);
+    if future_bound
+        .call_method0("done")
+        .and_then(|value| value.extract::<bool>())
+        .unwrap_or(true)
+    {
+        return;
+    }
+
+    let callback = match Py::new(
+        py,
+        CompletionCallback {
+            future: future.clone_ref(py),
+            result: Some(result),
+        },
+    ) {
+        Ok(callback) => callback,
+        Err(_) => return,
+    };
+    if context.bind(py).is_none() {
+        let _ = event_loop
+            .bind(py)
+            .call_method1("call_soon_threadsafe", (callback,));
+        return;
+    }
+    let context_run = match context.bind(py).getattr("run") {
+        Ok(context_run) => context_run,
+        Err(_) => return,
+    };
+    let _ = event_loop
+        .bind(py)
+        .call_method1("call_soon_threadsafe", (context_run, callback));
+}
+
+fn direct_tuple<'py>(
+    py: Python<'py>,
+    runtime: Arc<RuntimeConfig>,
+    parsed: ParsedRequest,
+    closed: Arc<AtomicBool>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let locals = pyo3_async_runtimes::tokio::get_current_locals(py)?;
+    let event_loop = locals.event_loop(py).unbind();
+    let context = locals.context(py).unbind();
+    let future = event_loop.bind(py).call_method0("create_future")?.unbind();
+    let return_future = future.clone_ref(py);
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+    future.bind(py).call_method1(
+        "add_done_callback",
+        (Py::new(py, CancellationCallback { tx: Some(cancel_tx) })?,),
+    )?;
+
+    pyo3_async_runtimes::tokio::get_runtime().spawn(async move {
+        let result = AssertUnwindSafe(async move {
+            if closed.load(Ordering::Acquire) {
+                return Err(FetchError::Closed);
+            }
+            tokio::select! {
+                result = fetch_legacy_lean(&runtime, parsed) => result,
+                _ = cancel_rx => Err(FetchError::Cancelled),
+            }
+        })
+        .catch_unwind()
+        .await;
+
+        Python::attach(|py| {
+            let result = match result {
+                Ok(result) => completion_result(py, result),
+                Err(payload) => Err(
+                    PyRuntimeError::new_err(format!(
+                        "rust future panicked: {}",
+                        panic_message(&*payload),
+                    ))
+                    .into_value(py)
+                    .into_any(),
+                ),
+            };
+            schedule_tuple_completion(py, &event_loop, &future, &context, result);
+        });
+    });
+
+    Ok(return_future.into_bound(py))
+}
+fn direct_list<'py>(
+    py: Python<'py>,
+    runtime: Arc<RuntimeConfig>,
+    parsed: Vec<ParsedRequest>,
+    size: usize,
+    closed: Arc<AtomicBool>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let locals = pyo3_async_runtimes::tokio::get_current_locals(py)?;
+    let event_loop = locals.event_loop(py).unbind();
+    let context = locals.context(py).unbind();
+    let future = event_loop.bind(py).call_method0("create_future")?.unbind();
+    let return_future = future.clone_ref(py);
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+    future.bind(py).call_method1(
+        "add_done_callback",
+        (Py::new(py, CancellationCallback { tx: Some(cancel_tx) })?,),
+    )?;
+
+    pyo3_async_runtimes::tokio::get_runtime().spawn(async move {
+        let result = AssertUnwindSafe(async move {
+            if closed.load(Ordering::Acquire) {
+                return Err((None, FetchError::Closed));
+            }
+
+            tokio::select! {
+                result = async move {
+                    let result_count = parsed.len();
+                    let mut pending = parsed.into_iter();
+                    let mut next_index = 0usize;
+                    let mut in_flight = FuturesUnordered::new();
+                    let mut output = (0..result_count).map(|_| None).collect::<Vec<_>>();
+
+                    for _ in 0..size {
+                        let Some(request) = pending.next() else { break };
+                        in_flight.push(fetch_indexed_legacy(
+                            runtime.as_ref(),
+                            next_index,
+                            request,
+                        ));
+                        next_index += 1;
+                    }
+
+                    while let Some((index, result)) = in_flight.next().await {
+                        match result {
+                            Ok((status, body)) => {
+                                output[index] = Some((status.as_u16(), body));
+                                if let Some(request) = pending.next() {
+                                    in_flight.push(fetch_indexed_legacy(
+                                        runtime.as_ref(),
+                                        next_index,
+                                        request,
+                                    ));
+                                    next_index += 1;
+                                }
+                            }
+                            Err(error) => {
+                                let mut failure = (index, error);
+                                // Failure policy: stop launching inputs after the first
+                                // observed failure, then poll (without waiting) every
+                                // result already ready. Report the lowest input index among
+                                // those completed failures and drop all still-pending
+                                // futures, which cancels their client work.
+                                while let Some(Some((ready_index, ready_result))) =
+                                    in_flight.next().now_or_never()
+                                {
+                                    if let Err(ready_error) = ready_result {
+                                        if ready_index < failure.0 {
+                                            failure = (ready_index, ready_error);
+                                        }
+                                    }
+                                }
+                                drop(in_flight);
+                                return Err((Some(failure.0), failure.1));
+                            }
+                        }
+                    }
+
+                    Ok(output
+                        .into_iter()
+                        .map(|result| {
+                            result.expect("every get_many input must have a completed result")
+                        })
+                        .collect::<Vec<_>>())
+                } => result,
+                _ = cancel_rx => Err((None, FetchError::Cancelled)),
+            }
+        })
+        .catch_unwind()
+        .await;
+
+        Python::attach(|py| {
+            let result = match result {
+                Ok(result) => completion_list_result(py, result),
+                Err(payload) => Err(
+                    PyRuntimeError::new_err(format!(
+                        "rust future panicked: {}",
+                        panic_message(&*payload),
+                    ))
+                    .into_value(py)
+                    .into_any(),
+                ),
+            };
+            schedule_completion(py, &event_loop, &future, &context, result);
+        });
+    });
+
+    Ok(return_future.into_bound(py))
+}
+
+
 fn legacy_tuple<'py>(
     py: Python<'py>,
     runtime: Arc<RuntimeConfig>,
@@ -968,6 +1346,25 @@ fn legacy_tuple<'py>(
             return Err(map_error(FetchError::Closed));
         }
         let (status, body) = fetch_legacy_complete(&runtime, parsed).await.map_err(map_error)?;
+        Python::attach(|py| Ok((status.as_u16(), PyBytes::new(py, &body).unbind())))
+    })
+}
+
+
+fn asyncio_tuple<'py>(
+    py: Python<'py>,
+    runtime: Arc<RuntimeConfig>,
+    parsed: ParsedRequest,
+    closed: Arc<AtomicBool>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let locals = pyo3_async_runtimes::tokio::get_current_locals(py)?;
+    pyo3_async_runtimes::tokio::future_into_py_with_locals(py, locals, async move {
+        if closed.load(Ordering::Acquire) {
+            return Err(map_error(FetchError::Closed));
+        }
+        let (status, body) = fetch_legacy_complete(&runtime, parsed)
+            .await
+            .map_err(map_error)?;
         Python::attach(|py| Ok((status.as_u16(), PyBytes::new(py, &body).unbind())))
     })
 }
@@ -1313,6 +1710,7 @@ fn start_websocket<'py>(
 
 #[pyfunction]
 #[pyo3(signature=(url, *, tls=None, http2=false))]
+
 fn get<'py>(
     py: Python<'py>,
     url: &str,
@@ -1323,7 +1721,7 @@ fn get<'py>(
         RuntimeConfig::new(selected_tls_config(py, tls.as_ref()).map_err(map_error)?, http2, None)
             .map_err(map_error)?,
     );
-    legacy_tuple(py, runtime, make_legacy_request(url)?, None)
+    direct_tuple(py, runtime, make_legacy_request(url)?, Arc::new(AtomicBool::new(false)))
 }
 
 #[pyfunction]
@@ -1454,8 +1852,62 @@ impl AsyncHTTPClient {
     fn get<'py>(&self, py: Python<'py>, url: &str) -> PyResult<Bound<'py, PyAny>> {
         if self.closed() { return Err(map_error(FetchError::Closed)); }
         let parsed = cached_legacy_request(&self.legacy_get_cache, url)?;
-        legacy_tuple(py, Arc::clone(&self.runtime), parsed, Some(Arc::clone(&self.closed)))
+        direct_tuple(py, Arc::clone(&self.runtime), parsed, Arc::clone(&self.closed))
     }
+    #[pyo3(signature=(url))]
+    fn _bridge_bench_get<'py>(
+        &self,
+        py: Python<'py>,
+        url: &str,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        if self.closed() {
+            return Err(map_error(FetchError::Closed));
+        }
+        let parsed = cached_legacy_request(&self.legacy_get_cache, url)?;
+        legacy_tuple(
+            py,
+            Arc::clone(&self.runtime),
+            parsed,
+            Some(Arc::clone(&self.closed)),
+        )
+    }
+
+    #[pyo3(signature=(url))]
+    fn _bridge_bench_get_direct<'py>(
+        &self,
+        py: Python<'py>,
+        url: &str,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        if self.closed() {
+            return Err(map_error(FetchError::Closed));
+        }
+        let parsed = cached_legacy_request(&self.legacy_get_cache, url)?;
+        direct_tuple(
+            py,
+            Arc::clone(&self.runtime),
+            parsed,
+            Arc::clone(&self.closed),
+        )
+    }
+
+    #[pyo3(signature=(url))]
+    fn _bridge_bench_get_asyncio<'py>(
+        &self,
+        py: Python<'py>,
+        url: &str,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        if self.closed() {
+            return Err(map_error(FetchError::Closed));
+        }
+        let parsed = cached_legacy_request(&self.legacy_get_cache, url)?;
+        asyncio_tuple(
+            py,
+            Arc::clone(&self.runtime),
+            parsed,
+            Arc::clone(&self.closed),
+        )
+    }
+
     #[cfg(feature = "diagnostics")]
     #[pyo3(signature=(capacity=4096))]
     fn _diagnostic_start(&self, capacity: usize) -> PyResult<()> {
@@ -1701,7 +2153,7 @@ impl AsyncHTTPPool {
     fn get<'py>(&self, py: Python<'py>, url: &str) -> PyResult<Bound<'py, PyAny>> {
         if self.closed() { return Err(map_error(FetchError::Closed)); }
         let parsed = cached_legacy_request(&self.legacy_get_cache, url)?;
-        legacy_tuple(py, Arc::clone(&self.runtime), parsed, Some(Arc::clone(&self.closed)))
+        direct_tuple(py, Arc::clone(&self.runtime), parsed, Arc::clone(&self.closed))
     }
     fn request<'py>(&self, py: Python<'py>, req: Py<Request>) -> PyResult<Bound<'py, PyAny>> {
         if self.closed() { return Err(map_error(FetchError::Closed)); }
@@ -1764,71 +2216,17 @@ impl AsyncHTTPPool {
     fn get_many<'py>(&self, py: Python<'py>, urls: Vec<String>) -> PyResult<Bound<'py, PyAny>> {
         if self.closed() { return Err(map_error(FetchError::Closed)); }
         // Validate the complete input before creating or scheduling the Python awaitable.
-        let parsed = urls.iter().map(|url| make_legacy_request(url)).collect::<PyResult<Vec<_>>>()?;
-        let runtime = Arc::clone(&self.runtime);
-        let closed = Arc::clone(&self.closed);
-        let size = self.size;
-        let locals = pyo3_async_runtimes::tokio::get_current_locals(py)?;
-        pyo3_async_runtimes::tokio::future_into_py_with_locals(py, locals, async move {
-            if closed.load(Ordering::Acquire) { return Err(map_error(FetchError::Closed)); }
-
-            let result_count = parsed.len();
-            let mut pending = parsed.into_iter().enumerate();
-            let mut in_flight = FuturesUnordered::new();
-            let mut output = (0..result_count).map(|_| None).collect::<Vec<_>>();
-
-            for _ in 0..size {
-                let Some((index, request)) = pending.next() else { break };
-                in_flight.push(fetch_indexed_legacy(
-                    Arc::clone(&runtime),
-                    index,
-                    request,
-                ));
-            }
-
-            while let Some((index, result)) = in_flight.next().await {
-                match result {
-                    Ok((status, body)) => {
-                        output[index] = Some((status.as_u16(), body));
-                        if let Some((next_index, request)) = pending.next() {
-                            in_flight.push(fetch_indexed_legacy(
-                                Arc::clone(&runtime),
-                                next_index,
-                                request,
-                            ));
-                        }
-                    }
-                    Err(error) => {
-                        let mut failure = (index, error);
-                        // Failure policy: stop launching inputs after the first observed
-                        // failure, then poll (without waiting) every result already ready.
-                        // Report the lowest input index among those completed failures and
-                        // drop all still-pending futures, which cancels their client work.
-                        while let Some(Some((ready_index, ready_result))) =
-                            in_flight.next().now_or_never()
-                        {
-                            if let Err(ready_error) = ready_result {
-                                if ready_index < failure.0 {
-                                    failure = (ready_index, ready_error);
-                                }
-                            }
-                        }
-                        drop(in_flight);
-                        return Err(map_get_many_error(failure.0, failure.1));
-                    }
-                }
-            }
-
-            Python::attach(|py| {
-                let list = PyList::empty(py);
-                for result in output {
-                    let (status, body) =
-                        result.expect("every get_many input must have a completed result");
-                    list.append((status, PyBytes::new(py, &body)))?;
-                }
-                Ok(list.unbind())
-            })
-        })
+        let parsed = urls
+            .into_iter()
+            .map(|url| make_legacy_request(&url))
+            .collect::<PyResult<Vec<_>>>()?;
+        direct_list(
+            py,
+            Arc::clone(&self.runtime),
+            parsed,
+            self.size,
+            Arc::clone(&self.closed),
+        )
     }
     fn request_many<'py>(&self, py: Python<'py>, requests: Vec<Py<Request>>) -> PyResult<Bound<'py, PyAny>> {
         if self.closed() { return Err(map_error(FetchError::Closed)); }

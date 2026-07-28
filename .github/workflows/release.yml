@@ -340,6 +340,7 @@ jobs:
               "docs/SECURITY.md",
               "docs/CODE_OF_CONDUCT.md",
               "docs/CHANGELOG.md",
+              "docs/BENCHMARKS.md",
               "docs/RELEASING.md",
           ):
               assert any(path.endswith(f"/{required}") for path in names), (required, names)
