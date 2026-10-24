@@ -136,7 +136,7 @@ jobs:
           ref: ${{ needs.validate-version.outputs.commit }}
 
       - name: Set up CPython 3.14
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: ${{ env.PYTHON_VERSION }}
 
@@ -175,7 +175,7 @@ jobs:
           ref: ${{ needs.validate-version.outputs.commit }}
 
       - name: Set up CPython 3.14
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: ${{ env.PYTHON_VERSION }}
           architecture: x64
